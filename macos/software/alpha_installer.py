@@ -46,6 +46,10 @@ class InstallerError(RuntimeError):
     pass
 
 
+class HIDWriteError(InstallerError):
+    """The output report did not reach the device completely."""
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -154,7 +158,17 @@ class IAP:
         return b"".join(self.request(0x12, 0x20 + n) for n in range(8))
 
     def reset(self, bootloader):
-        self.send(0x11, 0 if bootloader else 1)
+        """Send a reset. Return False when the half dropped USB first.
+
+        The half can reboot before macOS completes the output report. Then
+        hidapi reports a short write. The caller must confirm the new mode by
+        USB enumeration and must not assume that the reset occurred.
+        """
+        try:
+            self.send(0x11, 0 if bootloader else 1)
+        except HIDWriteError:
+            return False
+        return True
 
     def erase(self, offset, size):
         # Offsets are relative to 0x3000. This client never addresses IAP code.
@@ -263,6 +277,8 @@ def program_application(iap, side, image, version, progress=lambda event: None):
         iap.version_bytes()
         version_readback_supported = True
         version_readback_unavailable_reason = None
+    except HIDWriteError:
+        raise
     except InstallerError as exc:
         version_readback_supported = False
         version_readback_unavailable_reason = str(exc)
@@ -323,7 +339,7 @@ class HIDTransport:
     def write(self, packet):
         written = self.device.write(b"\0" + packet)
         if written not in (len(packet), len(packet) + 1):
-            raise InstallerError("Short HID write; update stopped.")
+            raise HIDWriteError("Short HID write; update stopped.")
 
     def read(self, length, timeout_ms):
         return bytes(self.device.read(length, timeout_ms))
@@ -481,19 +497,13 @@ def enter_iap(info):
         else:
             iap = IAP(transport)
             iap.info(side)
-            iap.reset(True)
+            if not iap.reset(True):
+                print("The reset reply did not complete. Waiting for IAP mode.", flush=True)
     finally:
         transport.close()
     # Bounded reconnect wait; no erase/write is attempted if enumeration fails.
-    for _ in range(40):
-        time.sleep(0.25)
-        candidates = [x for x in devices() if x["side"] == side and x["kind"] == "iap"]
-        if len(candidates) == 1:
-            check_serial_if_available(info, candidates[0])
-            return candidates[0]
-        if len(candidates) > 1:
-            break
-    raise InstallerError("IAP did not appear. No firmware was erased. Keep the saved backup and inspect the device state.")
+    return wait_single_interface(side, ("iap",), info,
+        "IAP did not appear as the only interface of this half. No firmware was erased. Keep the saved backup and inspect the device state.")
 
 
 def install(args):
@@ -543,8 +553,8 @@ def install(args):
         log["serial_compared"] = check_serial_if_available(record["device"], boot)
         log["verification"] = program_application(iap, args.side, image, version, progress)
         if args.reboot:
-            iap.reset(False)
             log["application_start_requested"] = True
+            log["application_start_write_complete"] = iap.reset(False)
             if args.purpose == "qmk":
                 transport.close()
                 transport = None
@@ -570,21 +580,32 @@ def install(args):
             transport.close()
 
 
-def wait_application(side, kind, previous=None):
-    selected = None
+def wait_single_interface(side, kinds, previous, message):
+    """Wait until this half shows exactly one interface, in one of kinds.
+
+    A reset reply can be lost. Then only enumeration shows the new mode.
+    The old interface must be gone, so that a second connected half of the
+    same side cannot be taken for the selected one.
+    """
     for _ in range(40):
         time.sleep(0.25)
-        candidates = [x for x in devices() if x["side"] == side and x["kind"] == kind]
-        if len(candidates) == 1:
-            selected = candidates[0]
-            break
-        if len(candidates) > 1:
-            raise InstallerError("More than one matching application interface appeared; readback stopped.")
-    if selected is None:
-        raise InstallerError("IAP checksum passed, but the application did not appear for readback. Keep the recovery record; hardware operation is not confirmed.")
-    if previous:
-        check_serial_if_available(previous, selected)
-    return selected
+        same_side = [x for x in devices() if x["side"] == side]
+        if len(same_side) == 1 and same_side[0]["kind"] in kinds:
+            if previous:
+                check_serial_if_available(previous, same_side[0])
+            return same_side[0]
+    raise InstallerError(message)
+
+
+def wait_started_application(side, previous=None):
+    """Wait until the half leaves IAP and shows a stock or QMK application."""
+    return wait_single_interface(side, ("stock", "qmk"), previous,
+        "The application did not appear as the only interface of this half. The half can still be in IAP mode.")
+
+
+def wait_application(side, kind, previous=None):
+    return wait_single_interface(side, (kind,), previous,
+        "IAP checksum passed, but the application did not appear as the only interface of this half. Keep the recovery record; hardware operation is not confirmed.")
 
 
 def verify_qmk_readback(side, image, version, previous=None):
@@ -659,6 +680,8 @@ def main(argv=None):
                 try:
                     iap = IAP(t); iap.info(args.side); iap.reset(False)
                 finally: t.close()
+                started = wait_started_application(args.side, info)
+                print(json.dumps(serializable_device(started), indent=2, ensure_ascii=False))
         elif args.command == "info":
             info = select_device(args.side); t = HIDTransport(info)
             try:
