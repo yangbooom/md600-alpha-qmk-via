@@ -132,6 +132,38 @@ class RecoveryDownloadTests(unittest.TestCase):
             self.assertEqual(prepare_stock.download_archive(), b"archive")
         self.assertNotIn("context", urlopen.call_args.kwargs)
 
+    def test_left_v10204_download_uses_its_own_url_and_size_limit(self):
+        source = prepare_stock.LEFT_V10204
+        with patch.object(prepare_stock.sys, "platform", "darwin"), \
+             patch.object(prepare_stock.subprocess, "run", side_effect=self.completed(b"other")) as run:
+            self.assertEqual(prepare_stock.download_archive(source["url"], source["archive_bytes"]), b"other")
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--url") + 1], source["url"])
+        self.assertEqual(command[command.index("--max-filesize") + 1], str(source["archive_bytes"]))
+        self.assertTrue(source["url"].startswith("https://archisite.co.jp/"))
+
+    def test_left_v10204_valid_cache_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cached = root/prepare_stock.LEFT_V10204["cache"]
+            cached.write_bytes(b"cached archive")
+            with patch.object(prepare_stock,"extract_left_v10204",return_value=(b"image", b"version")), \
+                 patch.object(prepare_stock,"download_archive",side_effect=AssertionError("no network")), \
+                 patch.object(Path,"write_bytes",autospec=True,side_effect=Path.write_bytes) as write:
+                prepare_stock.prepare_left_v10204(root)
+            written = [call.args[0].name for call in write.call_args_list]
+            self.assertNotIn(cached.name, written)
+            self.assertFalse(any(name.endswith(".partial") for name in written))
+            self.assertEqual(cached.read_bytes(), b"cached archive")
+
+    def test_left_v10204_changed_archive_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/"local.zip").write_bytes(b"x" * prepare_stock.LEFT_V10204["archive_bytes"])
+            with self.assertRaisesRegex(client.InstallerError, "2023-09 archive"):
+                prepare_stock.prepare_left_v10204(root/"output", root/"local.zip")
+            self.assertEqual(list((root/"output").iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

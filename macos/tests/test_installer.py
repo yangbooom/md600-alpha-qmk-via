@@ -1,5 +1,6 @@
 """Deterministic transport tests. Never open a physical USB device."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import struct
@@ -67,6 +68,8 @@ class SimulatedIAP:
                 self.reply(command, sub, b"\0")
             elif 0x20 <= sub <= 0x27:
                 offset = 0x3000 + (sub - 0x20) * 60
+                if self.fault == "short_version_probe":
+                    raise client.HIDWriteError("Short HID write; update stopped.")
                 if self.fault == "version_unsupported":
                     self.reply(command, sub, status=0xAAFF)
                 else:
@@ -96,6 +99,8 @@ class SimulatedIAP:
         elif command == 0x1F:
             assert 0 < sub <= 52 and sub % 4 == 0
             self.write_packets += 1
+            if self.fault == "short_data_write" and self.write_packets == 2:
+                raise client.HIDWriteError("Short HID write; update stopped.")
             absolute = 0x3000 + self.address
             decoded = client.xor_image(data[:sub]) if self.address >= 0x200 else data[:sub]
             assert absolute >= 0x3000 and absolute + sub <= 0x10000
@@ -110,6 +115,9 @@ class SimulatedIAP:
                 self.response = b""  # data reached flash, ACK did not reach host
         elif command == 0x11:
             self.resets.append(sub)
+            if self.fault == "reset_disconnect":
+                # The half reboots before the host completes the report.
+                raise client.HIDWriteError("Short HID write; update stopped.")
         else:
             raise AssertionError(f"Unknown command {command:#x}")
 
@@ -160,6 +168,72 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(transport.write_packets, 3)
         self.assertEqual(transport.flash[0x30B0:0x30B4], b"\xff" * 4)
         self.assertEqual(transport.resets, [])
+
+    def test_short_data_write_still_stops_before_commit(self):
+        transport = SimulatedIAP(fault="short_data_write")
+        with self.assertRaises(client.HIDWriteError):
+            client.program_application(client.IAP(transport), "left", make_image(), make_version())
+        self.assertEqual(transport.flash[0x30B0:0x30B4], b"\xff" * 4)
+        self.assertEqual(transport.resets, [])
+
+    def test_reset_disconnect_is_reported_not_raised(self):
+        transport = SimulatedIAP(fault="reset_disconnect")
+        self.assertFalse(client.IAP(transport).reset(True))
+        self.assertEqual(transport.resets, [0])
+        self.assertTrue(client.IAP(SimulatedIAP()).reset(False))
+
+    def test_enter_iap_waits_after_reset_disconnect(self):
+        transport = SimulatedIAP(fault="reset_disconnect")
+        transport.close = lambda: None
+        stock = {"side":"left","kind":"stock","serial_number":""}
+        boot = {"side":"left","kind":"iap","serial_number":""}
+        with patch.object(client,"HIDTransport",return_value=transport), \
+             patch.object(client,"devices",return_value=[boot]), patch.object(client.time,"sleep"):
+            self.assertEqual(client.enter_iap(stock), boot)
+        self.assertEqual(transport.resets, [0])
+
+    def test_enter_iap_fails_when_iap_never_appears(self):
+        transport = SimulatedIAP(fault="reset_disconnect")
+        transport.close = lambda: None
+        stock = {"side":"left","kind":"stock","serial_number":""}
+        with patch.object(client,"HIDTransport",return_value=transport), \
+             patch.object(client,"devices",return_value=[stock]), patch.object(client.time,"sleep"):
+            with self.assertRaisesRegex(client.InstallerError,"No firmware was erased"):
+                client.enter_iap(stock)
+
+    def test_reset_disconnect_never_selects_another_half_of_the_same_side(self):
+        transport = SimulatedIAP(fault="reset_disconnect")
+        transport.close = lambda: None
+        stock = {"side":"left","kind":"stock","serial_number":""}
+        other = {"side":"left","kind":"iap","serial_number":""}
+        with patch.object(client,"HIDTransport",return_value=transport), \
+             patch.object(client,"devices",return_value=[stock, other]), patch.object(client.time,"sleep"):
+            with self.assertRaisesRegex(client.InstallerError,"only interface"):
+                client.enter_iap(stock)
+        with patch.object(client,"devices",return_value=[other, {"side":"left","kind":"stock"}]), patch.object(client.time,"sleep"):
+            with self.assertRaisesRegex(client.InstallerError,"only interface"):
+                client.wait_application("left","stock")
+
+    def test_application_start_checks_the_serial(self):
+        started = {"side":"left","kind":"stock","serial_number":"B"}
+        with patch.object(client,"devices",return_value=[started]), patch.object(client.time,"sleep"):
+            with self.assertRaisesRegex(client.InstallerError,"serial changed"):
+                client.wait_started_application("left", {"serial_number":"A"})
+
+    def test_short_write_on_version_probe_stops_before_erase(self):
+        transport = SimulatedIAP(fault="short_version_probe")
+        with self.assertRaises(client.HIDWriteError):
+            client.program_application(client.IAP(transport), "left", make_image(), make_version())
+        self.assertFalse([x for x in transport.operations if x[0] == 0x1D and x[1] == 0])
+        self.assertEqual(transport.resets, [])
+
+    def test_application_start_is_confirmed_by_enumeration(self):
+        app = {"side":"left","kind":"stock"}
+        with patch.object(client,"devices",return_value=[app]), patch.object(client.time,"sleep"):
+            self.assertEqual(client.wait_started_application("left"), app)
+        with patch.object(client,"devices",return_value=[{"side":"left","kind":"iap"}]), patch.object(client.time,"sleep"):
+            with self.assertRaisesRegex(client.InstallerError,"still be in IAP"):
+                client.wait_started_application("left")
 
     def test_erase_timeout_stops_before_application_erase(self):
         transport = SimulatedIAP(fault="erase_timeout")
@@ -264,6 +338,56 @@ class InstallerTests(unittest.TestCase):
 
     def test_changed_archive_rejected_without_extracting(self):
         with self.assertRaises(client.InstallerError): prepare_stock.extract(b"not the official archive")
+
+    def test_stock_version_selects_its_own_files_and_hashes(self):
+        image, version = make_image(), make_version()
+        entry = ("alt.bin", client.sha256(image), client.sha256(version), "alt-version.bin")
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(client.STOCK_ALTERNATIVES, {"left": {"V1.02.04": entry}}):
+            root = Path(temp)
+            (root/"alt.bin").write_bytes(image)
+            (root/"alt-version.bin").write_bytes(version)
+            self.assertEqual(client.require_stock_recovery(root, "left", "V1.02.04"), version)
+            (root/"alt-version.bin").write_bytes(version[:-1] + b"x")
+            with self.assertRaisesRegex(client.InstallerError, "SHA-256"):
+                client.require_stock_recovery(root, "left", "V1.02.04")
+        with self.assertRaisesRegex(client.InstallerError, "No verified V1.02.04"):
+            client.stock_recovery_entry("right", "V1.02.04")
+        self.assertEqual(client.stock_recovery_entry("left")[3], "stock-left-version-page.bin")
+        self.assertEqual(client.STOCK_ALTERNATIVES["left"]["V1.02.04"][1], prepare_stock.LEFT_V10204["image_sha256"])
+
+    def test_restore_rejects_an_image_of_another_stock_version(self):
+        image, version = make_image(), make_version()
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(client,"require_stock_recovery",return_value=version), \
+             patch.object(client,"select_device",side_effect=AssertionError("USB must not open")):
+            firmware = Path(temp)/"image.bin"
+            firmware.write_bytes(image)
+            base = ["install","--side","left","--firmware",str(firmware),"--purpose","restore"]
+            self.assertEqual(client.main(base + ["--stock-version","V1.02.04"]), 1)
+            self.assertEqual(client.main(base), 1)
+            for value in ("V1.02.04", ""):
+                qmk = ["install","--side","left","--firmware",str(firmware),"--stock-version",value]
+                with patch("sys.stderr", new_callable=io.StringIO) as error:
+                    self.assertEqual(client.main(qmk), 1)
+                self.assertIn("only to stock restoration", error.getvalue())
+
+    def test_missing_v10204_files_name_their_own_preparation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(client.InstallerError, "--left-v1.02.04"):
+                client.require_stock_recovery(temp, "left", "V1.02.04")
+
+    def test_menu_v10204_does_not_need_the_default_archive(self):
+        menu = importlib.import_module("menu")
+        item = {"image":"stock-left-V1.02.04.bin","image_sha256":"a"*64,"version":"V1.02.04"}
+        with patch("builtins.input", side_effect=["l", "2"]), patch("builtins.print"), \
+             patch.object(menu.prepare_stock,"prepare",side_effect=AssertionError("2024 archive must not be needed")), \
+             patch.object(menu.prepare_stock,"prepare_left_v10204",return_value=(Path("/r"), item)), \
+             patch.object(menu.client,"main",return_value=0) as run:
+            self.assertEqual(menu.restore_stock(), 0)
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--stock-version") + 1], "V1.02.04")
+        self.assertEqual(command[command.index("--purpose") + 1], "restore")
 
     def test_non_mac_physical_access_refused(self):
         with patch.object(client.sys,"platform","linux"):
